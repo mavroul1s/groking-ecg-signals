@@ -1,0 +1,20 @@
+# Python artifacts
+__pycache__/
+*.pyc
+.env
+
+# LaTeX build files
+*.aux
+*.log
+*.out
+*.bbl
+*.blg
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+
+# Ignore massive weights (allow specific small ones later if needed)
+results/weights/*.pt
+results/weights/*.pth
+!results/weights/final_model_lightweight.pt
