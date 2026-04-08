@@ -6,7 +6,7 @@ While grokking has been extensively studied in toy algorithmic datasets and smal
 
 ## Project Overview
 
-We use a ResNet-50 1D architecture as our baseline, adapting the methodology from a highly-cited paper on Atrial Fibrillation detection:
+We use a ResNet-50 1D architecture as our baseline, adapting the methodology from a highly-cited paper on physiological signal classification:
 * **Baseline Paper:** [ECG data dependency for atrial fibrillation detection based on residual networks](https://www.nature.com/articles/s41598-021-97308-1)
 
 The authors of the baseline paper noted high internal accuracy (98-99%) but catastrophic overfitting on external datasets (53-92%). Our goal is to replicate this architecture and force the model into the grokking regime—training well past the point of zero training loss with high weight decay—to observe if the model eventually discovers generalizing circuitry.
