@@ -1,358 +1,225 @@
 """
-src/utils.py
-
 Dataset and DataLoader utilities for the MIT-BIH Arrhythmia Database.
-Kaggle source: https://www.kaggle.com/datasets/mondejar/mitbih-database
-
-Dataset format (CSV):
-    - 188 columns per row.
-    - Columns 0-186: raw ECG signal values (float32), 187 samples per beat.
-    - Column 187: integer class label (0-4).
-
-Class mapping (AAMI standard):
-    0 -> N  (Normal beat)
-    1 -> S  (Supraventricular ectopic beat)
-    2 -> V  (Ventricular ectopic beat)
-    3 -> F  (Fusion beat)
-    4 -> Q  (Unknown / paced beat)
-
-Grokking note:
-    The dataset is heavily class-imbalanced (N dominates).
-    We expose the imbalance via class_weights() so the training loop can
-    pass them to CrossEntropyLoss for fair multi-class evaluation.
-    For grokking experiments, we intentionally do NOT over-sample or
-    under-sample: we want the model to memorize the real distribution
-    first, then generalize.
+Handles raw signal processing, segmentation, and grokking evaluation metrics.
 """
 
 import os
-from pathlib import Path
-from typing import Optional, Tuple
-
-import numpy as np
+import random
 import pandas as pd
+import numpy as np
 import torch
-from torch.utils.data import DataLoader, Dataset
+from typing import List, Optional, Tuple
+from collections import Counter
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
+# --- Constants ---
 
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
+DS1_RECORDS = [
+    "101", "106", "108", "109", "112", "114", "115", "116",
+    "118", "119", "122", "124", "201", "203", "205", "207",
+    "208", "209", "215", "220", "223", "230",
+]
 
-# Expected file names inside the dataset directory
-TRAIN_FILE = "mitbih_train.csv"
-TEST_FILE = "mitbih_test.csv"
+DS2_RECORDS = [
+    "100", "103", "105", "111", "113", "117", "121", "123",
+    "200", "202", "210", "212", "213", "214", "219", "221",
+    "222", "228", "231", "232", "233", "234",
+]
 
-# Number of ECG signal samples per beat window
-SIGNAL_LENGTH = 187
-
-# Number of output classes (AAMI standard)
-NUM_CLASSES = 5
-
-CLASS_NAMES = {
-    0: "N  (Normal)",
-    1: "S  (Supraventricular)",
-    2: "V  (Ventricular)",
-    3: "F  (Fusion)",
-    4: "Q  (Unknown/Paced)",
+AAMI_MAP = {
+    "N": 0, "L": 0, "R": 0, "e": 0, "j": 0,
+    "A": 1, "a": 1, "J": 1, "S": 1,
+    "V": 2, "E": 2,
+    "F": 3,
+    "/": 4, "f": 4, "Q": 4,
 }
 
+CLASS_NAMES = {0: "N (Normal)", 1: "S (SVE)", 2: "V (VE)", 3: "F (Fusion)", 4: "Q (Unknown)"}
+NUM_CLASSES = 5
+BEAT_BEFORE = 90
+BEAT_AFTER  = 96
+BEAT_LENGTH = BEAT_BEFORE + BEAT_AFTER + 1  # 187
 
-# ---------------------------------------------------------------------------
-# Dataset
-# ---------------------------------------------------------------------------
+
+# --- Record loading ---
+def load_record(record_id, data_dir, channel=1):
+    """
+    Reads signal from .csv and annotations from annotations.txt.
+    Channel 1 is typically the MLII lead in these CSV exports.
+    """
+    csv_path = os.path.join(data_dir, f"{record_id}.csv")
+    txt_path = os.path.join(data_dir, f"{record_id}annotations.txt")
+    
+    # 1. Read Signal
+    df = pd.read_csv(csv_path)
+    # Extract the specified column (ignoring headers)
+    signal = df.iloc[:, channel].values.astype(np.float32)
+    
+    # Normalize signal
+    mean, std = signal.mean(), signal.std()
+    if std > 1e-8:
+        signal = (signal - mean) / std
+        
+    # 2. Read Annotations
+    samples = []
+    symbols = []
+    
+    with open(txt_path, 'r') as f:
+        for line in f:
+            parts = line.strip().split()
+            # Find the first element that is a valid integer (Sample #)
+            sample_col_idx = -1
+            for i, p in enumerate(parts):
+                if p.isdigit():
+                    sample_col_idx = i
+                    break
+            
+            # The symbol is typically the column immediately after the sample number
+            if sample_col_idx != -1 and (sample_col_idx + 1) < len(parts):
+                sample_idx = int(parts[sample_col_idx])
+                symbol = parts[sample_col_idx + 1]
+                samples.append(sample_idx)
+                symbols.append(symbol)
+                
+    return signal, samples, symbols
+
+
+def segment_beats(signal, r_peaks, symbols, before=BEAT_BEFORE, after=BEAT_AFTER):
+    """
+    Extracts individual beats from the continuous signal using the annotated R-peaks.
+    """
+    n = len(signal)
+    length = before + after + 1
+    beats_list, labels_list = [], []
+    
+    for peak, sym in zip(r_peaks, symbols):
+        # Only keep beats that map to a known AAMI class
+        if sym not in AAMI_MAP:
+            continue
+            
+        start, end = peak - before, peak + after + 1
+        
+        # Skip beats that are too close to the start or end of the record
+        if start < 0 or end > n:
+            continue
+            
+        beats_list.append(signal[start:end].copy())
+        labels_list.append(AAMI_MAP[sym])
+        
+    if len(beats_list) == 0:
+        return np.empty((0, length), np.float32), np.empty((0,), np.int64)
+        
+    return np.stack(beats_list).astype(np.float32), np.array(labels_list, np.int64)
+
+def build_dataset_arrays(record_list, data_dir, channel=1):
+    all_beats, all_labels = [], []
+    for rid in record_list:
+        csv_path = os.path.join(data_dir, f"{rid}.csv")
+        txt_path = os.path.join(data_dir, f"{rid}annotations.txt")
+        
+        if not os.path.exists(csv_path) or not os.path.exists(txt_path):
+            print(f"  [WARN] Data for {rid} not found, skipping.")
+            continue
+            
+        try:
+            sig, peaks, syms = load_record(rid, data_dir, channel)
+            beats, labels = segment_beats(sig, peaks, syms)
+            all_beats.append(beats)
+            all_labels.append(labels)
+            print(f"  [OK] {rid}: {len(beats)} beats, dist={dict(Counter(labels.tolist()))}")
+        except Exception as e:
+            print(f"  [ERR] {rid}: {e}")
+            
+    X = np.concatenate(all_beats, axis=0)
+    y = np.concatenate(all_labels, axis=0)
+    return X, y
+
+
+# --- Dataset ---
 
 class MITBIHDataset(Dataset):
-    """
-    PyTorch Dataset for the MIT-BIH Arrhythmia Database (CSV format).
+    def __init__(self, beats, labels, noise_std=0.0, augment_flip=False):
+        self.beats = torch.from_numpy(beats).float()
+        self.labels = torch.from_numpy(labels).long()
+        self.noise_std = noise_std
+        self.augment_flip = augment_flip
 
-    Each sample is a single ECG heartbeat window of 187 time steps.
-    The signal is returned as a float32 tensor of shape (1, 187) to match
-    the expected input of ResNet50_1D (batch, channels, length).
-
-    Args:
-        csv_path  (str | Path): Full path to the CSV file (train or test).
-        normalize (bool):       If True, apply per-sample z-score normalization.
-                                The signal mean and std are computed per beat,
-                                not globally, to handle inter-patient amplitude
-                                variation common in ECG data.
-                                Default: True.
-        verbose   (bool):       If True, print dataset statistics on load.
-                                Default: True.
-    """
-
-    def __init__(
-        self,
-        csv_path: str | Path,
-        normalize: bool = True,
-        verbose: bool = True,
-    ):
-        super().__init__()
-        self.csv_path = Path(csv_path)
-        self.normalize = normalize
-
-        if not self.csv_path.exists():
-            raise FileNotFoundError(
-                f"[utils] Dataset file not found: {self.csv_path}\n"
-                f"        Make sure the Kaggle dataset has been downloaded "
-                f"and the path is correct."
-            )
-
-        # Load CSV (no header row in this dataset)
-        raw = pd.read_csv(self.csv_path, header=None)
-
-        # Validate shape
-        assert raw.shape[1] == SIGNAL_LENGTH + 1, (
-            f"[utils] Expected {SIGNAL_LENGTH + 1} columns, "
-            f"got {raw.shape[1]}. Check the CSV format."
-        )
-
-        # Split signal and labels
-        self.signals = raw.iloc[:, :SIGNAL_LENGTH].values.astype(np.float32)
-        self.labels = raw.iloc[:, SIGNAL_LENGTH].values.astype(np.int64)
-
-        if verbose:
-            self._print_stats()
-
-    def _print_stats(self) -> None:
-        """Print a summary of the dataset class distribution."""
-        total = len(self.labels)
-        print(f"[utils] Loaded: {self.csv_path.name} | {total:,} samples")
-        print(f"[utils] Class distribution:")
-        for cls_id, cls_name in CLASS_NAMES.items():
-            count = int((self.labels == cls_id).sum())
-            pct = 100.0 * count / total
-            print(f"        Class {cls_id} {cls_name:<28} : {count:>6,} ({pct:5.1f}%)")
-
-    def __len__(self) -> int:
+    def __len__(self):
         return len(self.labels)
 
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Return a single (signal, label) pair.
-
-        Args:
-            idx (int): Sample index.
-
-        Returns:
-            signal (torch.Tensor): Shape (1, 187), dtype float32.
-            label  (torch.Tensor): Scalar, dtype int64.
-        """
-        signal = self.signals[idx].copy()  # copy to avoid in-place mutation
-
-        if self.normalize:
-            mean = signal.mean()
-            std = signal.std()
-            # Guard against flat signals (std == 0) to avoid division by zero
-            if std > 1e-8:
-                signal = (signal - mean) / std
-
-        # Add channel dimension: (187,) -> (1, 187)
-        signal_tensor = torch.from_numpy(signal).unsqueeze(0)
-        label_tensor = torch.tensor(self.labels[idx], dtype=torch.long)
-
-        return signal_tensor, label_tensor
-
-    def class_weights(self) -> torch.Tensor:
-        """
-        Compute inverse-frequency class weights for use with CrossEntropyLoss.
-
-        Because MIT-BIH is heavily imbalanced (class N >> others),
-        these weights ensure the loss penalizes misclassification of
-        minority classes proportionally.
-
-        Formula: weight[c] = total_samples / (num_classes * count[c])
-
-        Returns:
-            torch.Tensor: Shape (NUM_CLASSES,), dtype float32.
-        """
-        counts = np.bincount(self.labels, minlength=NUM_CLASSES).astype(np.float32)
-        # Avoid division by zero for any class with zero samples
-        counts = np.where(counts == 0, 1.0, counts)
-        weights = len(self.labels) / (NUM_CLASSES * counts)
-        return torch.from_numpy(weights.astype(np.float32))
+    def __getitem__(self, idx):
+        beat = self.beats[idx].clone()
+        label = self.labels[idx]
+        if self.augment_flip and random.random() > 0.5:
+            beat = -beat
+        if self.noise_std > 0.0:
+            beat = beat + torch.randn_like(beat) * self.noise_std
+        return beat.unsqueeze(0), label
 
 
-# ---------------------------------------------------------------------------
-# DataLoader factory
-# ---------------------------------------------------------------------------
+def make_weighted_sampler(labels):
+    counts = Counter(labels.tolist())
+    total = len(labels)
+    cw = {c: total / n for c, n in counts.items()}
+    sw = np.array([cw[l] for l in labels], dtype=np.float32)
+    return WeightedRandomSampler(torch.from_numpy(sw), total, replacement=True)
+
 
 def get_dataloaders(
-    data_dir: str | Path,
-    batch_size: int = 256,
-    num_workers: int = 2,
-    normalize: bool = True,
-    pin_memory: bool = True,
-    verbose: bool = True,
-) -> Tuple[DataLoader, DataLoader, torch.Tensor]:
-    """
-    Build train and test DataLoaders for the MIT-BIH dataset.
+    data_dir, batch_size=256, channel=0, train_noise_std=0.0,
+    use_balanced_sampler=True, num_workers=2, pin_memory=True,
+    train_records=None, test_records=None, small_subset=None, seed=42
+):
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    train_recs = train_records or DS1_RECORDS
+    test_recs  = test_records  or DS2_RECORDS
 
-    The train loader shuffles data each epoch.
-    The test loader does not shuffle (deterministic evaluation).
+    print(f"Loading training records ({len(train_recs)})...")
+    X_train, y_train = build_dataset_arrays(train_recs, data_dir, channel)
+    print(f"\nLoading test records ({len(test_recs)})...")
+    X_test, y_test = build_dataset_arrays(test_recs, data_dir, channel)
 
-    Args:
-        data_dir    (str | Path): Directory containing mitbih_train.csv
-                                  and mitbih_test.csv.
-        batch_size  (int):        Number of samples per batch.
-                                  Grokking runs typically use large batches
-                                  (256-512) so weight decay dominates
-                                  over stochastic gradient noise.
-        num_workers (int):        Number of parallel data loading workers.
-                                  Set to 0 on Kaggle if multiprocessing
-                                  causes issues.
-        normalize   (bool):       Pass-through to MITBIHDataset.normalize.
-        pin_memory  (bool):       Pin memory for faster GPU transfer.
-                                  Set to False if running on CPU only.
-        verbose     (bool):       Print dataset and loader statistics.
+    if small_subset is not None:
+        rng = np.random.default_rng(seed)
+        ti = rng.choice(len(X_train), min(small_subset, len(X_train)), replace=False)
+        vi = rng.choice(len(X_test),  min(small_subset // 4, len(X_test)), replace=False)
+        X_train, y_train = X_train[ti], y_train[ti]
+        X_test,  y_test  = X_test[vi],  y_test[vi]
+        print(f"[SUBSET] {len(X_train)} train / {len(X_test)} test beats")
 
-    Returns:
-        train_loader (DataLoader):    Training DataLoader.
-        test_loader  (DataLoader):    Test DataLoader.
-        class_weights (torch.Tensor): Inverse-frequency weights for loss.
-                                      Computed from the training set.
-    """
-    data_dir = Path(data_dir)
+    beat_length = X_train.shape[1]
+    print(f"\nBeat length: {beat_length}, Train: {len(X_train)}, Test: {len(X_test)}")
+    print(f"Train class dist: {dict(Counter(y_train.tolist()))}")
+    print(f"Test  class dist: {dict(Counter(y_test.tolist()))}")
 
-    train_dataset = MITBIHDataset(
-        csv_path=data_dir / TRAIN_FILE,
-        normalize=normalize,
-        verbose=verbose,
-    )
-    test_dataset = MITBIHDataset(
-        csv_path=data_dir / TEST_FILE,
-        normalize=normalize,
-        verbose=verbose,
-    )
+    train_ds = MITBIHDataset(X_train, y_train, noise_std=train_noise_std)
+    test_ds  = MITBIHDataset(X_test,  y_test,  noise_std=0.0)
 
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-        drop_last=True,  # drop incomplete last batch for stable batch norm
-    )
-
-    test_loader = DataLoader(
-        test_dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-        drop_last=False,
-    )
-
-    if verbose:
-        print(
-            f"\n[utils] Train loader | "
-            f"batches={len(train_loader):,} | "
-            f"batch_size={batch_size} | "
-            f"samples={len(train_dataset):,}"
-        )
-        print(
-            f"[utils] Test loader  | "
-            f"batches={len(test_loader):,} | "
-            f"batch_size={batch_size} | "
-            f"samples={len(test_dataset):,}"
-        )
-
-    class_weights = train_dataset.class_weights()
-
-    if verbose:
-        print(f"[utils] Class weights (from train set):")
-        for i, w in enumerate(class_weights):
-            print(f"        Class {i} {CLASS_NAMES[i]:<28} : {w.item():.4f}")
-
-    return train_loader, test_loader, class_weights
-
-
-# ---------------------------------------------------------------------------
-# Utility: compute per-class accuracy from predictions
-# ---------------------------------------------------------------------------
-
-def per_class_accuracy(
-    all_preds: np.ndarray,
-    all_labels: np.ndarray,
-) -> dict:
-    """
-    Compute per-class accuracy from flat prediction and label arrays.
-
-    Useful for evaluating grokking progress beyond overall accuracy,
-    especially given the class imbalance in MIT-BIH.
-
-    Args:
-        all_preds  (np.ndarray): Predicted class indices, shape (N,).
-        all_labels (np.ndarray): Ground truth class indices, shape (N,).
-
-    Returns:
-        dict: {class_id (int): accuracy (float)} for each class.
-    """
-    results = {}
-    for cls_id in range(NUM_CLASSES):
-        mask = all_labels == cls_id
-        if mask.sum() == 0:
-            results[cls_id] = float("nan")
-        else:
-            results[cls_id] = float((all_preds[mask] == all_labels[mask]).mean())
-    return results
-
-
-# ---------------------------------------------------------------------------
-# Smoke test (run directly: python src/utils.py)
-# ---------------------------------------------------------------------------
-
-if __name__ == "__main__":
-    import sys
-    import os
-
-    print("--- MITBIHDataset Smoke Test ---")
-
-    data_dir = None
-    
-    # 1. Check if a path was passed via command line
-    if len(sys.argv) > 1 and not sys.argv[1].startswith("-f"):
-        data_dir = Path(sys.argv[1])
+    if use_balanced_sampler:
+        sampler = make_weighted_sampler(y_train)
+        train_loader = DataLoader(train_ds, batch_size=batch_size, sampler=sampler,
+                                  num_workers=num_workers, pin_memory=pin_memory, drop_last=True)
     else:
-        # 2. Foolproof auto-discovery for Kaggle environments
-        print("[utils] Auto-searching for dataset in /kaggle/input/...")
-        for root, dirs, files in os.walk("/kaggle/input"):
-            if "mitbih_train.csv" in files:
-                data_dir = Path(root)
-                print(f"[utils] Automatically found dataset at: {data_dir}")
-                break
-        
-        # 3. Fallback to current directory
-        if data_dir is None:
-            data_dir = Path(".")
-            print(f"[utils] Could not find data in /kaggle/input/. Defaulting to: {data_dir}")
+        train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,
+                                  num_workers=num_workers, pin_memory=pin_memory, drop_last=True)
 
-    try:
-        train_loader, test_loader, class_weights = get_dataloaders(
-            data_dir=data_dir,
-            batch_size=32,
-            num_workers=0,   # safe default for smoke test
-            pin_memory=False,
-            verbose=True,
-        )
+    test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False,
+                             num_workers=num_workers, pin_memory=pin_memory)
+    return train_loader, test_loader, beat_length
 
-        # Inspect one batch
-        signals, labels = next(iter(train_loader))
-        print(f"\n[smoke] Batch signal shape : {signals.shape}")
-        print(f"[smoke] Batch label shape  : {labels.shape}")
-        print(f"[smoke] Signal dtype       : {signals.dtype}")
-        print(f"[smoke] Label dtype        : {labels.dtype}")
-        print(f"[smoke] Signal min/max     : {signals.min().item():.4f} / {signals.max().item():.4f}")
-        print(f"[smoke] Unique labels in batch: {labels.unique().tolist()}")
-        print(f"[smoke] Class weights      : {class_weights.tolist()}")
 
-        assert signals.shape == (32, 1, 187), "Signal shape mismatch."
-        assert labels.shape == (32,), "Label shape mismatch."
-        assert signals.dtype == torch.float32, "Signal dtype mismatch."
-        assert labels.dtype == torch.int64, "Label dtype mismatch."
+@torch.no_grad()
+def evaluate_accuracy(model, loader, device):
+    model.eval()
+    correct = total = 0
+    for beats, labels in loader:
+        beats, labels = beats.to(device, non_blocking=True), labels.to(device, non_blocking=True)
+        preds = model(beats).argmax(dim=1)
+        correct += (preds == labels).sum().item()
+        total   += labels.size(0)
+    return correct / total if total > 0 else 0.0
 
-        print("\n[smoke] All assertions passed. DataLoader is ready.")
-        
-    except FileNotFoundError as e:
-        print(f"\n[Error] {e}")
-        print("Please verify the dataset is added to the Kaggle notebook.")
+
+def compute_weight_l2_norm(model):
+    return sum(p.data.norm(2).item() ** 2 for p in model.parameters() if p.requires_grad) ** 0.5
